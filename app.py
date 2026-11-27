@@ -1,241 +1,227 @@
+python
 from fastapi import FastAPI, HTTPException, UploadFile, File
 from fastapi.responses import HTMLResponse, FileResponse, StreamingResponse
 from pydantic import BaseModel
 from typing import List, Optional
+from sqlalchemy import create_engine, Column, Integer, String, Float, Text, DateTime
+from sqlalchemy.orm import declarative_base, sessionmaker
+from docx import Document
+from docx.shared import Pt
+from docx.enum.text import WD_ALIGN_PARAGRAPH
+from docx.oxml import OxmlElement
+from docx.oxml.ns import qn
+from datetime import datetime
+import numpy as np
 import requests
 import pandas as pd
 import io
 import os
+import json
 import smtplib
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 
-from database import salvar_processo_db, listar_processos_db
-from gerador_doc import gerar_documento_completo
+# --- CONFIGURAÇÃO DE PASTAS E BANCO DE DADOS ---
+os.makedirs("documentos_gerados", exist_ok=True)
+SQLALCHEMY_DATABASE_URL = "sqlite:///./banco_precos_ro.db"
+engine = create_engine(SQLALCHEMY_DATABASE_URL, connect_args={"check_same_thread": False})
+SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+Base = declarative_base()
 
-app = FastAPI(title="Banco de Preços & Planejamento - Rio das Ostras")
+class ProcessoSalvo(Base):
+    __tablename__ = "processos"
+    id = Column(Integer, primary_key=True, index=True)
+    numero_processo = Column(String, index=True)
+    secretaria = Column(String)
+    objeto = Column(Text)
+    valor_global = Column(Float)
+    dados_json = Column(Text)
+    arquivo_docx = Column(String)
+    criado_em = Column(DateTime, default=datetime.utcnow)
 
-# --- MODELOS ---
-class AmostraSchema(BaseModel):
-    fonte: str
-    orgao_ou_fornecedor: str
-    data_coleta: str
-    valor_unitario: float
-    link_fonte: Optional[str] = ""
-    desconsiderado: bool = False
-    justificativa_descarte: Optional[str] = ""
+Base.metadata.create_all(bind=engine)
 
-class ItemSchema(BaseModel):
-    codigo_catmat: Optional[str] = ""
-    descricao: str
-    unidade: str
-    quantidade: float
-    metodo_escolhido: str = "menor_preco"
-    amostras: List[AmostraSchema]
-
-class ProcessoSchema(BaseModel):
-    numero_processo: str
-    secretaria_solicitante: str
-    objeto: str
-    justificativa_necessidade: str
-    gerar_etp: bool = False
-    gerar_mapa_risco: bool = False
-    gerar_tr: bool = False
-    itens: List[ItemSchema]
-
-class CotacaoEmailSchema(BaseModel):
-    smtp_host: str
-    smtp_port: int
-    smtp_user: str
-    smtp_pass: str
-    destinatarios: List[str]
-    numero_processo: str
-    secretaria: str
-    prazo_resposta: str
-    itens_texto: str
-
-# --- 1. PESQUISA OFICIAL COM LINKS DIRETOS PARA AS FONTES ---
-@app.get("/api/pesquisar")
-def pesquisar_fontes_oficiais(termo: str = "", catmat: str = ""):
-    resultados = []
-
-    # Fonte 1: PNCP (Gera o link direto para o edital/contratação no portal oficial)
-    if termo:
-        try:
-            resp_pncp = requests.get(
-                "https://pncp.gov.br/api/consulta/v1/contratacoes/publicacao",
-                params={"q": termo, "pagina": 1, "tamanhoPagina": 10},
-                timeout=12
-            )
-            if resp_pncp.status_code == 200:
-                for item in resp_pncp.json().get("data", []):
-                    valor = item.get("valorTotalHomologado") or item.get("valorTotalEstimado") or 0
-                    cnpj = item.get("orgaoEntidade", {}).get("cnpj", "")
-                    ano = item.get("anoCompra", "")
-                    seq = item.get("sequencialCompra", "")
-                    link_oficial = f"https://pncp.gov.br/app/editais/{cnpj}/{ano}/{seq}" if (cnpj and ano and seq) else "https://pncp.gov.br/app/editais"
-                    
-                    if valor > 0:
-                        resultados.append({
-                            "fonte": "PNCP",
-                            "orgao": f"{item.get('orgaoEntidade', {}).get('razaoSocial')} ({item.get('unidadeOrgao', {}).get('ufSigla')})",
-                            "descricao": item.get("objetoCompra"),
-                            "data": (item.get("dataPublicacaoPncp") or "")[:10],
-                            "valor": float(valor),
-                            "link_fonte": link_oficial
-                        })
-        except Exception:
-            pass
-
-    # Fonte 2: Compras.gov.br (Preços Praticados CATMAT com link oficial de consulta)
-    if catmat and catmat.isdigit():
-        try:
-            resp_cg = requests.get(
-                "https://dadosabertos.compras.gov.br/modulo-pesquisa-preco/1_consultarMaterial",
-                params={"codigoItemCatalogo": int(catmat), "pagina": 1, "tamanhoPagina": 10},
-                timeout=12
-            )
-            if resp_cg.status_code == 200:
-                for item in resp_cg.json().get("resultado", []):
-                    valor_u = item.get("precoUnitario") or 0
-                    id_compra = item.get("idCompra", "")
-                    link_cg = f"https://dadosabertos.compras.gov.br/modulo-pesquisa-preco/1_consultarMaterial?codigoItemCatalogo={catmat}"
-                    if valor_u > 0:
-                        resultados.append({
-                            "fonte": f"Compras.gov (CATMAT {catmat})",
-                            "orgao": f"{item.get('nomeUasg')} ({item.get('uf')})",
-                            "descricao": item.get("descricaoItem"),
-                            "data": (item.get("dataCompra") or "")[:10],
-                            "valor": float(valor_u),
-                            "link_fonte": link_cg
-                        })
-        except Exception:
-            pass
-
-    return {"resultados": resultados}
-
-# --- 2. IMPORTAÇÃO E MODELO DE PLANILHA EXCEL ---
-@app.get("/api/modelo-planilha")
-def baixar_modelo_planilha():
-    df = pd.DataFrame([
-        {"codigo_catmat": "461515", "descricao": "Notebook Corporativo i7 16GB SSD 512GB", "unidade": "UN", "quantidade": 10, "metodo_escolhido": "menor_preco"},
-        {"codigo_catmat": "284122", "descricao": "Papel Sulfite A4 75g Caixa com 10 Resmas", "unidade": "CX", "quantidade": 50, "metodo_escolhido": "mediana"}
-    ])
-    buffer = io.BytesIO()
-    with pd.ExcelWriter(buffer, engine='openpyxl') as writer:
-        df.to_excel(writer, index=False, sheet_name="Itens_Pesquisa")
-    buffer.seek(0)
-    return StreamingResponse(
-        buffer,
-        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        headers={"Content-Disposition": "attachment; filename=modelo_itens_rio_das_ostras.xlsx"}
-    )
-
-@app.post("/api/importar-planilha")
-async def importar_planilha(file: UploadFile = File(...)):
+def salvar_processo_db(numero: str, secretaria: str, objeto: str, valor_global: float, payload: dict, arquivo: str):
+    db = SessionLocal()
     try:
-        conteudo = await file.read()
-        if file.filename.endswith(".csv"):
-            df = pd.read_csv(io.BytesIO(conteudo))
-        else:
-            df = pd.read_excel(io.BytesIO(conteudo))
-        
-        df = df.fillna("")
-        itens = []
-        for _, row in df.iterrows():
-            if str(row.get("descricao")).strip():
-                itens.append({
-                    "codigo_catmat": str(row.get("codigo_catmat", "")).replace(".0", ""),
-                    "descricao": str(row.get("descricao")),
-                    "unidade": str(row.get("unidade", "UN")),
-                    "quantidade": float(row.get("quantidade", 1)),
-                    "metodo_escolhido": str(row.get("metodo_escolhido", "menor_preco")),
-                    "amostras": []
-                })
-        return {"itens": itens}
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Erro ao ler planilha: {str(e)}")
-
-# --- 3. DISPARO DE COTAÇÃO POR E-MAIL PARA FORNECEDORES ---
-@app.post("/api/enviar-cotacao-email")
-def enviar_cotacao_email(dados: CotacaoEmailSchema):
-    try:
-        server = smtplib.SMTP(dados.smtp_host, dados.smtp_port, timeout=15)
-        server.starttls()
-        server.login(dados.smtp_user, dados.smtp_pass)
-
-        corpo = f"""
-Prezados Senhores,
-
-A {dados.secretaria} do Município de Rio das Ostras/RJ, em atendimento ao Art. 23 da Lei Federal nº 14.133/2021, 
-à IN SEGES/ME nº 65/2021 e ao Decreto Municipal nº 3.884/2024, solicita cotação formal de preços para instrução 
-do Processo Administrativo nº {dados.numero_processo}.
-
-ITENS SOLICITADOS:
-{dados.itens_texto}
-
-INSTRUÇÕES PARA ENVIO DA PROPOSTA:
-1. Informar Razão Social, CNPJ, endereço, telefone e e-mail;
-2. Informar valor unitário, valor total, marca/modelo (quando aplicável) e validade mínima de 60 dias;
-3. Prazo para envio da proposta: até {dados.prazo_resposta}.
-
-Atenciosamente,
-Equipe de Planejamento e Compras - {dados.secretaria}
-Prefeitura Municipal de Rio das Ostras/RJ
-        """
-
-        enviados = 0
-        for email_dest in dados.destinatarios:
-            email_dest = email_dest.strip()
-            if email_dest:
-                msg = MIMEMultipart()
-                msg['From'] = dados.smtp_user
-                msg['To'] = email_dest
-                msg['Subject'] = f"Solicitação de Cotação de Preços - Proc. {dados.numero_processo} - Rio das Ostras/RJ"
-                msg.attach(MIMEText(corpo, 'plain', 'utf-8'))
-                server.send_message(msg)
-                enviados += 1
-
-        server.quit()
-        return {"mensagem": f"Solicitação enviada com sucesso para {enviados} fornecedor(es)!"}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Falha no envio SMTP: {str(e)}")
-
-# --- 4. GERAÇÃO DE DOCUMENTOS E HISTÓRICO ---
-@app.post("/api/gerar-processo")
-def criar_processo(payload: ProcessoSchema):
-    try:
-        dados_dict = payload.model_dump()
-        caminho_arquivo, valor_global = gerar_documento_completo(dados_dict)
-        proc_id = salvar_processo_db(
-            numero=payload.numero_processo,
-            secretaria=payload.secretaria_solicitante,
-            objeto=payload.objeto,
+        novo = ProcessoSalvo(
+            numero_processo=numero,
+            secretaria=secretaria,
+            objeto=objeto,
             valor_global=valor_global,
-            payload=dados_dict,
-            arquivo=caminho_arquivo
+            dados_json=json.dumps(payload, ensure_ascii=False),
+            arquivo_docx=arquivo
         )
-        return {"id": proc_id, "valor_global": valor_global, "arquivo": os.path.basename(caminho_arquivo)}
-    except ValueError as ve:
-        raise HTTPException(status_code=400, detail=str(ve))
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Erro interno: {str(e)}")
+        db.add(novo)
+        db.commit()
+        db.refresh(novo)
+        return novo.id
+    finally:
+        db.close()
 
-@app.get("/api/download/{nome_arquivo}")
-def baixar_arquivo(nome_arquivo: str):
-    caminho = os.path.join("documentos_gerados", nome_arquivo)
-    if not os.path.exists(caminho):
-        raise HTTPException(status_code=404, detail="Arquivo não encontrado.")
-    return FileResponse(caminho, filename=nome_arquivo, media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+def listar_processos_db():
+    db = SessionLocal()
+    try:
+        return db.query(ProcessoSalvo).order_by(ProcessoSalvo.criado_em.desc()).all()
+    finally:
+        db.close()
 
-@app.get("/api/historico")
-def obter_historico():
-    lista = listar_processos_db()
-    return [
-        {
-            "id": p.id,
-            "numero": p.numero_processo,
-            "secretaria": p.secretaria,
-            "objeto": p.objeto,
-            "valor_global": p.valor_global,
-            "arquivo": os.path.basename(p.arquivo_docx),
+# --- MOTOR JURÍDICO E GERADOR DOCX ---
+def adicionar_hyperlink(paragrafo, url, texto):
+    part = paragrafo.part
+    r_id = part.relate_to(url, "http://openxmlformats.org", is_external=True)
+    hyperlink = OxmlElement('w:hyperlink')
+    hyperlink.set(qn('r:id'), r_id)
+    new_run = OxmlElement('w:r')
+    rPr = OxmlElement('w:rPr')
+    c = OxmlElement('w:color')
+    c.set(qn('w:val'), '0563C1')
+    u = OxmlElement('w:u')
+    u.set(qn('w:val'), 'single')
+    rPr.append(c)
+    rPr.append(u)
+    new_run.append(rPr)
+    new_run.text = texto
+    hyperlink.append(new_run)
+    paragrafo._p.append(hyperlink)
+
+def calcular_estatisticas(item: dict):
+    amostras = item.get("amostras", [])
+    validas = [float(a["valor_unitario"]) for a in amostras if not a.get("desconsiderado", False)]
+    if not validas:
+        raise ValueError(f"O item '{item['descricao']}' não possui amostras válidas.")
+
+    media = float(np.mean(validas))
+    mediana = float(np.median(validas))
+    menor_preco = float(np.min(validas))
+    desvio = float(np.std(validas))
+    cv = (desvio / media * 100) if media > 0 else 0.0
+
+    metodo = item.get("metodo_escolhido", "menor_preco")
+    mapa = {"media": media, "mediana": mediana, "menor_preco": menor_preco}
+    valor_ref = mapa.get(metodo, menor_preco)
+
+    if len(validas) < 3:
+        status = "ALERTA DE CONFORMIDADE: Menos de 3 preços válidos (Exige justificativa - IN 65/21 e Decreto 3.884/24)."
+    elif cv > 25.0:
+        status = f"ALERTA ESTATÍSTICO: CV elevado ({cv:.2f}% > 25%). Recomenda-se MEDIANA ou MENOR PREÇO."
+    else:
+        status = f"CONFORME: Cesta homogênea (CV: {cv:.2f}%) com {len(validas)} amostras válidas."
+
+    return {
+        "qtd_validas": len(validas),
+        "media": round(media, 2),
+        "mediana": round(mediana, 2),
+        "menor_preco": round(menor_preco, 2),
+        "cv": round(cv, 2),
+        "metodo": metodo,
+        "valor_unitario": round(valor_ref, 2),
+        "valor_total": round(valor_ref * float(item["quantidade"]), 2),
+        "status": status
+    }
+
+def gerar_documento_completo(dados: dict):
+    doc = Document()
+    titulo = doc.add_heading("MUNICÍPIO DE RIO DAS OSTRAS - RJ", 0)
+    titulo.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    sub = doc.add_paragraph(f"{dados['secretaria_solicitante'].upper()}\nProcesso Administrativo nº {dados['numero_processo']}")
+    sub.alignment = WD_ALIGN_PARAGRAPH.CENTER
+
+    doc.add_paragraph("Enquadramento Legal: Lei Federal nº 14.133/2021, IN SEGES/ME nº 65/2021 e Decreto Municipal nº 3.884/2024 (Rio das Ostras).")
+
+    itens_calculados = []
+    valor_global = 0.0
+    for item in dados["itens"]:
+        stats = calcular_estatisticas(item)
+        valor_global += stats["valor_total"]
+        itens_calculados.append((item, stats))
+
+    if dados.get("gerar_etp"):
+        doc.add_page_break()
+        doc.add_heading("ESTUDO TÉCNICO PRELIMINAR (ETP)", level=1)
+        doc.add_heading("1. Descrição da Necessidade", level=2)
+        doc.add_paragraph(dados["justificativa_necessidade"])
+        doc.add_heading("2. Objeto e Requisitos", level=2)
+        doc.add_paragraph(f"Objeto: {dados['objeto']}. Entrega/execução no Município de Rio das Ostras/RJ.")
+        doc.add_heading("3. Levantamento de Mercado", level=2)
+        doc.add_paragraph(f"Pesquisa conforme IN 65/2021 e Decreto nº 3.884/2024. Valor estimado: R$ {valor_global:,.2f}.")
+        doc.add_heading("4. Viabilidade", level=2)
+        doc.add_paragraph("Declara-se VIÁVEL a contratação.")
+
+    if dados.get("gerar_mapa_risco"):
+        doc.add_page_break()
+        doc.add_heading("MAPA DE ANÁLISE E GERENCIAMENTO DE RISCOS", level=1)
+        riscos = [
+            ("Planejamento", "Distorção na pesquisa de preços.", "Média", "Alto", "Saneamento estatístico e consulta a fontes oficiais.", "Exclusão de outliers com justificativa."),
+            ("Seleção", "Licitação deserta ou fracassada.", "Baixa", "Alto", "Especificação padronizada e ampla divulgação.", "Revisão do TR e republicação."),
+            ("Gestão", "Atraso ou desconformidade na entrega.", "Média", "Médio", "Fiscalização formal do contrato.", "Notificação e sanções da Lei 14.133/2021.")
+        ]
+        tabela = doc.add_table(rows=1, cols=6)
+        tabela.style = 'Table Grid'
+        for i, h in enumerate(["Fase", "Evento de Risco", "Prob.", "Impacto", "Ação Preventiva", "Contingência"]):
+            tabela.rows.cells[i].text = h
+        for r in riscos:
+            row = tabela.add_row().cells
+            for i, val in enumerate(r):
+                row[i].text = val
+
+    if dados.get("gerar_tr"):
+        doc.add_page_break()
+        doc.add_heading("TERMO DE REFERÊNCIA (TR)", level=1)
+        doc.add_heading("1. Objeto", level=2)
+        doc.add_paragraph(dados["objeto"])
+        doc.add_heading("2. Justificativa", level=2)
+        doc.add_paragraph(dados["justificativa_necessidade"])
+        doc.add_heading("3. Planilha Estimativa", level=2)
+        tab_tr = doc.add_table(rows=1, cols=5)
+        tab_tr.style = 'Table Grid'
+        for i, h in enumerate(["Item", "Descrição", "Unid.", "Qtd.", "Total Estimado"]):
+            tab_tr.rows.cells[i].text = h
+        for idx, (item, stats) in enumerate(itens_calculados, 1):
+            r = tab_tr.add_row().cells
+            r.text = str(idx)
+            r.text = item["descricao"]
+            r.text = item["unidade"]
+            r.text = str(item["quantidade"])
+            r.text = f"R$ {stats['valor_total']:,.2f}"
+
+    if dados.get("gerar_etp") or dados.get("gerar_mapa_risco") or dados.get("gerar_tr"):
+        doc.add_page_break()
+
+    doc.add_heading("RELATÓRIO DE CONSOLIDAÇÃO DAS PESQUISAS DE PREÇOS", level=1)
+    doc.add_paragraph("Memória de cálculo analítica e links oficiais das fontes pesquisadas (Lei 14.133/21, IN 65/21 e Decreto 3.884/24):")
+
+    for idx, (item, stats) in enumerate(itens_calculados, 1):
+        doc.add_heading(f"Item {idx}: {item['descricao']}", level=2)
+        doc.add_paragraph(f"Unidade: {item['unidade']} | Quantidade: {item['quantidade']} | CATMAT: {item.get('codigo_catmat') or 'N/I'}")
+        tab_am = doc.add_table(rows=1, cols=6)
+        tab_am.style = 'Table Grid'
+        for i, h in enumerate(["Fonte", "Órgão / Fornecedor", "Data", "Valor Unit.", "Link da Fonte", "Situação"]):
+            tab_am.rows.cells[i].text = h
+        for am in item["amostras"]:
+            r = tab_am.add_row().cells
+            r.text = am["fonte"]
+            r.text = am["orgao_ou_fornecedor"]
+            r.text = am["data_coleta"]
+            r.text = f"R$ {float(am['valor_unitario']):,.2f}"
+            url_fonte = am.get("link_fonte", "").strip()
+            p_link = r.paragraphs
+            if url_fonte.startswith("http"):
+                adicionar_hyperlink(p_link, url_fonte, "Acessar Fonte Oficial")
+            else:
+                p_link.text = url_fonte or "Cotação Direta"
+            r.text = f"DESCONSIDERADO: {am.get('justificativa_descarte') or 'Outlier'}" if am.get("desconsiderado") else "VÁLIDO"
+
+        p_stats = doc.add_paragraph()
+        p_stats.add_run("\nMemória Estatística:\n").bold = True
+        p_stats.add_run(
+            f"• Amostras Válidas: {stats['qtd_validas']} | Média: R$ {stats['media']:,.2f} | "
+            f"Mediana: R$ {stats['mediana']:,.2f} | Menor Preço: R$ {stats['menor_preco']:,.2f}\n"
+            f"• CV: {stats['cv']}% | Critério: {stats['metodo'].upper()} | Unitário: R$ {stats['valor_unitario']:,.2f} | Total: R$ {stats['valor_total']:,.2f}\n"
+            f"• Parecer: {stats['status']}"
+        )
+
+    p_total = doc.add_paragraph()
+    run_tot = p_total.add_run(f"\nVALOR GLOBAL CONSOLIDADO: R$ {valor_global:,.2f}")
+    run_tot.bold = True
+    run_tot.font.size = Pt(12)
